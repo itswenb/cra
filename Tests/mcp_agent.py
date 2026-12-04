@@ -31,11 +31,13 @@ profile = folder / "data"
 profile.mkdir()
 work_profile = str(uuid.uuid4()).upper()
 work_space_name = "Private Profile Space"
+space_theme = {"colors": ["#8389FF", "#8389FF"], "intensity": 0.5, "noise": 0.0,
+               "appearance": "light", "accent": "#8389FF", "solid": True, "key": ["#8389FF"]}
 sidebar = {"version": 1, "spaceOrder": [], "spaces": [], "items": [],
            "profiles": [{"id": work_profile, "name": "Private Profile"}]}
 for title, profile_id in (("Personal", None), (work_space_name, work_profile)):
     space_id = str(uuid.uuid4()).upper()
-    space = {"id": space_id, "title": title, "emoji": "", "createdAt": "2026-11-21T14:56:36Z"}
+    space = {"id": space_id, "title": title, "emoji": "", "theme": space_theme, "createdAt": "2026-11-21T14:56:36Z"}
     if profile_id:
         space["profileID"] = profile_id
     for kind in ("favorites", "pinned", "today"):
@@ -761,7 +763,7 @@ try:
     public_url = url + "/agent.html?allowed-profile-visit"
     public_tab = value(again.tool("tab_open", url=public_url, space="Personal"))["tabId"]
     def ready(tab_id):
-        response = again.tool("page_wait", tabId=tab_id, selector="#name", state="visible", timeoutMs=1000)
+        response = again.tool("page_wait", tabId=tab_id, selector="#card", state="visible", timeoutMs=1000)
         return not failure(response)
     for target in (private_tab, windowless, public_tab):
         eventually(lambda: ready(target))
