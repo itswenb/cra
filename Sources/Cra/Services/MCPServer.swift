@@ -9,6 +9,9 @@ final class MCPServer {
     private(set) var enabled = false
     private(set) var status = "Off"
     private(set) var lastTool = ""
+    private(set) var updatingProfileAccess = false
+    private(set) var profileAccessError: String?
+    @ObservationIgnored private var nativeProfileUpdateFailed = false
     /// The user's answers (mcp.json in the data folder, so a test copy's stay its own).
     private var settings = MCPServer.loadSettings() {
         didSet { MCPServer.save(settings) }
@@ -16,14 +19,52 @@ final class MCPServer {
     /// Agents the user answered, remembered by identity (MCPAgents). Settings lists and forgets them.
     var agents: [MCPAgent] { settings.agents }
     var limitsProfiles: Bool { settings.allowedProfileKeys != nil }
+    var limitsNativeProfiles: Bool { limitsProfiles || updatingProfileAccess }
     func allowsProfile(_ id: UUID?) -> Bool { settings.allowsProfile(id) }
 
+    func hasAllowedProfiles(in store: SidebarStore) -> Bool {
+        allowsProfile(nil) || store.profiles.contains { allowsProfile($0.id) }
+    }
+
+    func setAllProfiles(_ allowed: Bool) {
+        updateProfileAccess { $0.setAllProfiles(allowed, profiles: $1) }
+    }
+
     func setProfile(_ id: UUID?, allowed: Bool) {
+        updateProfileAccess { $0.setProfile(id, allowed: allowed, profiles: $1) }
+    }
+
+    private func updateProfileAccess(_ edit: @escaping (inout MCPSettings, [UUID]) -> Void) {
+        guard let app, !updatingProfileAccess else { return }
+        let profiles = app.store.profiles.map(\.id)
+        var updated = settings
+        edit(&updated, profiles)
+        guard updated != settings else { return }
+        profileAccessError = nil
+        if updated.allowedProfileKeys != nil && (!limitsProfiles || nativeProfileUpdateFailed) {
+            updatingProfileAccess = true
+            NativeMessagingHosts.revokeAgentHost(in: AppPaths.chromiumCache) { [weak self] blocked in
+                guard let self else { return }
+                self.updatingProfileAccess = false
+                guard blocked else {
+                    self.profileAccessError = "Cra couldn’t pause Claude in Chrome. Profile access stayed the same. Try again."
+                    if !self.limitsProfiles { self.relinkNativeHosts() }
+                    return
+                }
+                self.nativeProfileUpdateFailed = false
+                // Other Agents settings can still change while the native host is being paused.
+                var current = self.settings
+                edit(&current, profiles)
+                self.applyProfileAccess(current)
+            }
+        } else {
+            applyProfileAccess(updated)
+        }
+    }
+
+    private func applyProfileAccess(_ updated: MCPSettings) {
         guard let app else { return }
         let wasLimited = limitsProfiles
-        var updated = settings
-        updated.setProfile(id, allowed: allowed, profiles: app.store.profiles.map(\.id))
-        guard updated != settings else { return }
         settings = updated
         profileAccessRevision = UUID()
 
@@ -41,11 +82,22 @@ final class MCPServer {
             pages.removeValue(forKey: tabID)?.detach()
             pointerPositions.removeValue(forKey: tabID)
         }
+        for window in app.mainWindows {
+            window.browsers.reloadTabsWithRevokedAgentScripts {
+                scriptedBrowsers.contains($0) && !allowsBrowser($0, store: app.store)
+            }
+        }
         working = working.filter { allowedTab($0.key, app: app) != nil }
         showWorking()
-        if wasLimited != limitsProfiles {
-            if limitsProfiles { NativeMessagingHosts.revokeAgentHost(in: AppPaths.chromiumCache) }
-            relinkNativeHosts()
+        if wasLimited != limitsProfiles { relinkNativeHosts() }
+    }
+
+    func nativeProfileAccessUpdated(_ success: Bool) {
+        nativeProfileUpdateFailed = !success
+        if !success {
+            profileAccessError = limitsProfiles
+                ? "Cra couldn’t pause Claude in Chrome. Quit Cra to end active connections."
+                : "Cra couldn’t restore Claude in Chrome. Restart Cra to try again."
         }
     }
     /// page_evaluate: off unless the user turns it on, since a script can read anything a page
@@ -116,6 +168,8 @@ final class MCPServer {
     @ObservationIgnored private var transfers: [UUID: MCPTransfers] = [:]
     @ObservationIgnored private var pointerPositions: [UUID: CGPoint] = [:]
     @ObservationIgnored private var agentRoutedTabs: Set<UUID> = []
+    // A live page can move to another window or split pane without keeping its tab runtime.
+    @ObservationIgnored private let scriptedBrowsers = NSHashTable<CraBrowser>.weakObjects()
     private var path: String { AppPaths.file("mcp.sock").path }
 
     var configuration: String {
@@ -155,8 +209,12 @@ final class MCPServer {
     }
 
     private func relinkNativeHosts() {
-        NativeMessagingHosts.relink(into: AppPaths.chromiumCache, limitsProfiles: limitsProfiles,
-                                    clock: app?.composition.clock ?? LiveScheduler.shared)
+        let limited = limitsNativeProfiles
+        NativeMessagingHosts.relink(into: AppPaths.chromiumCache, limitsProfiles: limited,
+                                    clock: app?.composition.clock ?? LiveScheduler.shared) { [weak self] updated in
+            guard let self, limited == self.limitsNativeProfiles else { return }
+            self.nativeProfileAccessUpdated(updated)
+        }
     }
 
     private func listen() {
@@ -416,11 +474,13 @@ final class MCPServer {
         agentRoutedTabs.insert(id)
     }
 
-    func isAgentRouted(_ id: UUID) -> Bool { agentRoutedTabs.contains(id) }
+    func isAgentRouted(_ id: UUID) -> Bool {
+        agentRoutedTabs.contains(id) || app?.runtime(for: id).map { scriptedBrowsers.contains($0.browser) } == true
+    }
 
     func isRestrictedAgentBrowser(_ browser: CraBrowser) -> Bool {
         guard limitsProfiles else { return false }
-        return browser.isAgent || app?.mainWindows.contains { window in
+        return browser.isAgent || scriptedBrowsers.contains(browser) || app?.mainWindows.contains { window in
             window.browsers.tabID(of: browser).map(isAgentRouted) == true
         } == true
     }
@@ -547,7 +607,7 @@ final class MCPServer {
         if name == "history_search" { historySearch(arguments, canContinue: canContinue, completion: completion); return }
         if name == "folder_create" { folderCreate(arguments, completion: completion); return }
         guard let text = arguments["tabId"] as? String, let id = UUID(uuidString: text), allowsTab(id, owner: owner, app: app) else {
-            completion(MCPProtocol.content("Normal tab unavailable.", failed: true)); return
+            completion(MCPProtocol.content("This tab is unavailable. Use tabs_list to find tabs you can access.", failed: true)); return
         }
         if let agent = agentNames[owner] { noteActivity(agent: agent, session: owner, tool: name, arguments: arguments) }
         if name == "page_batch" { batch(id, arguments, owner: owner, canContinue: canContinue, completion: completion); return }
@@ -720,6 +780,7 @@ final class MCPServer {
                     }
                 } else if name == "page_evaluate" {
                     let expression = arguments["expression"] as! String
+                    if agentTabs[id] == nil { scriptedBrowsers.add(browser) }
                     // Non-input stdio EOF still drains the response, as the bridge contract promises.
                     let value = try await cdp.call("Runtime.evaluate", ["expression": expression, "returnByValue": true, "awaitPromise": true, "timeout": 10000], timeout: 15)
                     result = try MCPCDP.content(value)
@@ -1051,11 +1112,17 @@ final class MCPServer {
             if allowsSpace(focused, store: store) { return (focused, "") }
         }
         let accessible = store.spaceOrder.filter { allowsSpace($0, store: store) }.compactMap(store.space)
+        guard let first = accessible.first else {
+            let message = hasAllowedProfiles(in: store)
+                ? "No browser space is available to agents."
+                : "No profiles are available to agents. Select a profile in Settings → Agents."
+            return (nil, message)
+        }
         if let name {
             if let match = accessible.first(where: { $0.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) { return (match.id, "") }
             return (nil, "No accessible space is called \(name). Spaces: " + accessible.map(\.title).joined(separator: ", ") + ".")
         }
-        return (accessible.first?.id, "No browser space is available to agents.")
+        return (first.id, "")
     }
 
     private func folders(in sid: UUID) -> [SidebarItem] {

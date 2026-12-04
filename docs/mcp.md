@@ -37,7 +37,7 @@ is on does Cra write that extension's native messaging host for Claude Code, or 
 Claude Code installed in a browser you imported from, and turning it off also ends the connection
 the extension already has. While access is limited to selected profiles, Cra pauses the shared
 Claude in Chrome connector. Claude Code can still connect through MCP and use the selected
-profiles. Cra restores its native host manifest when you allow all profiles again.
+profiles. Check **All profiles** to restore the shared connector.
 
 Keep Cra running. After moving the app or changing profiles, the tiles say **Update**.
 CraDev has its own profile and socket.
@@ -125,11 +125,14 @@ work only in web pages (http and https): Chrome's settings and password pages, e
 DevTools and local files are listed (`webPage: false`) but refused, and clicks or typing into an
 extension's frame inside a page (a password manager's menu) are refused too.
 
-In **Settings ▸ Agents ▸ Profiles agents can access**, all profiles are checked by default,
-including Default. Uncheck any profile to remove it from tab discovery and block calls targeting
-its tabs or spaces, even from a client that already knows their IDs. Its windowless pages close
-and their in-progress downloads are cancelled. With an explicit selection, a newly created
-profile needs to be checked before agents can use it.
+In **Settings ▸ Agents ▸ Profiles agents can access**, **All profiles** is checked by default.
+It covers Default and any profiles you add later. Uncheck **All profiles** to edit each profile
+individually. Cra remembers your individual selection when you switch back to **All profiles**.
+With an individual selection, new profiles start unchecked.
+
+Unchecking a profile hides its tabs and blocks calls to its tabs or spaces, even from a client
+that already knows their IDs. Its windowless agent pages close and their downloads are cancelled.
+Cra reloads tabs in which an agent ran JavaScript, which can discard unsaved changes in those tabs.
 
 When no space is named, Cra uses the focused space if agents can use it, or another accessible
 space if one exists. An explicitly named space has to be accessible. Restricted history search

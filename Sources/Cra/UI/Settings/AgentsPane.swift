@@ -16,13 +16,13 @@ struct AgentsPane: View {
             VStack(alignment: .leading, spacing: 0) {
                 AgentsBanner()
                 VStack(alignment: .leading, spacing: 0) {
-                    SettingsBlurb("Let the AI agents you already use, like Claude, Codex and Cursor, work in Cra: they open tabs, read pages and act in them, signed in as you. Pick yours and Cra adds itself to it.")
+                    SettingsBlurb("Agents like Claude, Codex and Cursor can open tabs, read pages and act as you. Choose the profiles they can use, then connect your agent.")
                         .padding(.top, 20)
                     statusCard.padding(.top, 16)
+                    SettingsHeader("Profiles agents can access").padding(.top, 20).accessibilityAddTraits(.isHeader)
+                    profileAccess
                     SettingsHeader("Connect an agent").padding(.top, 20)
                     SettingsCard { MCPAgentTiles() }
-                    SettingsHeader("Profiles agents can access").padding(.top, 20)
-                    profileAccess
                     SettingsHeader("What agents may do").padding(.top, 20)
                     access
                     answered
@@ -35,27 +35,53 @@ struct AgentsPane: View {
     }
 
     private var profileAccess: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let profiles = [nil] + store.profiles.map { Optional($0.id) }
+        let names = profiles.map(store.profileName)
+        let counts = Dictionary(grouping: names, by: { $0.lowercased() }).mapValues(\.count)
+        return VStack(alignment: .leading, spacing: 0) {
+            SettingsFootnote("With All profiles checked, agents can also use profiles you add later. Claude in Chrome requires All profiles.")
+            SettingsFootnote("Removing access closes windowless agent pages and reloads tabs where agents ran JavaScript. Unsaved changes in those tabs may be lost.")
+                .padding(.bottom, 8)
             SettingsCard {
-                profileCheckbox(nil)
-                ForEach(store.profiles) { profile in
+                profileCheckbox("All profiles", isOn: Binding(get: { !server.limitsProfiles }, set: { server.setAllProfiles($0) }))
+                ForEach(Array(profiles.enumerated()), id: \.element) { index, id in
                     SettingsCardDivider()
-                    profileCheckbox(profile.id)
+                    let name = names[index]
+                    let detail = (counts[name.lowercased()] ?? 0) > 1 ? profileDetail(id, index: index) : nil
+                    profileCheckbox(name, detail: detail,
+                                    isOn: Binding(get: { server.allowsProfile(id) }, set: { server.setProfile(id, allowed: $0) }))
+                        .disabled(!server.limitsProfiles)
                 }
             }
-            SettingsFootnote("Uncheck a profile to hide its tabs and keep agents from using it.")
-            if server.limitsProfiles {
-                SettingsFootnote("Claude in Chrome is paused in Cra while profile access is limited. Claude can still connect to Cra through MCP.")
+            .disabled(server.updatingProfileAccess)
+            if server.updatingProfileAccess {
+                SettingsFootnote("Pausing Claude in Chrome…")
+            } else if let error = server.profileAccessError {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.system(size: 11)).foregroundStyle(.red)
+                    .padding(.leading, SettingsMetrics.cardRowInset).padding(.top, 6)
+            } else if server.enabled && server.limitsProfiles {
+                SettingsFootnote("Claude in Chrome is paused. You can still connect Claude Code through MCP.")
             }
         }
     }
 
-    private func profileCheckbox(_ id: UUID?) -> some View {
-        Toggle(isOn: Binding(get: { server.allowsProfile(id) }, set: { server.setProfile(id, allowed: $0) })) {
-            Text(store.profileName(id)).font(.system(size: 13))
+    private func profileDetail(_ id: UUID?, index: Int) -> String {
+        guard let id else { return "Default profile" }
+        let spaces = store.spaces(usingProfile: id).map(\.title)
+        return "Profile \(index + 1) · " + (spaces.isEmpty ? "No Spaces" : spaces.joined(separator: ", "))
+    }
+
+    private func profileCheckbox(_ name: String, detail: String? = nil, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.system(size: 13))
+                if let detail { Text(detail).font(.system(size: 11)).foregroundStyle(.secondary) }
+            }
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .toggleStyle(.checkbox)
+        .accessibilityLabel(detail.map { "\(name), \($0)" } ?? name)
         .padding(.horizontal, 12)
         .frame(minHeight: 36)
     }
@@ -64,18 +90,23 @@ struct AgentsPane: View {
     /// a big switch.
     private var statusCard: some View {
         let on = server.enabled
+        let noProfiles = on && !server.hasAllowedProfiles(in: store)
+        let ready = on && !noProfiles
         let allowed = server.agents.filter(\.allowed)
         return HStack(alignment: .center, spacing: 16) {
             ZStack {
-                Circle().fill(on ? Color.green.opacity(0.18) : Color.primary.opacity(0.07)).frame(width: 64, height: 64)
-                ArtAgentFace(size: 34, fill: on ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color.gray, rim: .white)
+                Circle().fill(ready ? Color.green.opacity(0.18) : Color.primary.opacity(0.07)).frame(width: 64, height: 64)
+                ArtAgentFace(size: 34, fill: ready ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color.gray, rim: .white)
                     .offset(x: 2, y: 1)
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(on ? "Agents can use Cra" : "Agents can’t use Cra yet").font(.system(size: 17, weight: .semibold))
+                Text(noProfiles ? "No profiles available to agents" : (on ? "Agents can use Cra" : "Agents can’t use Cra yet"))
+                    .font(.system(size: 17, weight: .semibold))
                 if server.status.hasPrefix("Could not start") {
                     // The server's own words when it couldn't listen, as the switch row used to show them.
                     Text(server.status).font(.system(size: 12)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                } else if noProfiles {
+                    Text("Select a profile to let agents use Cra.").font(.system(size: 12)).foregroundStyle(.secondary)
                 } else {
                     Text(on ? ((allowed.isEmpty && !server.approvesAgents) ? "Pick your agent below, then ask it to do something in Cra." : "Last tool: \(server.lastTool.isEmpty ? "none yet" : server.lastTool)")
                             : "Pick your agent below and Cra turns this on.")
@@ -101,9 +132,9 @@ struct AgentsPane: View {
         }
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(on ? Color.green.opacity(0.06) : Color(nsColor: SettingsPalette.card)))
+            .fill(ready ? Color.green.opacity(0.06) : Color(nsColor: SettingsPalette.card)))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(on ? Color.green.opacity(0.35) : Color.settingsHairline, lineWidth: 1))
+            .strokeBorder(ready ? Color.green.opacity(0.35) : Color.settingsHairline, lineWidth: 1))
     }
 
     /// JavaScript, history, auto-approval, how long an agent stays on screen and the glow on its page, each with its
@@ -118,7 +149,7 @@ struct AgentsPane: View {
             }
             SettingsCardDivider()
             SettingsSwitchRow("Let agents read your history",
-                              detail: "Agents can search the pages you visited, not only the tabs that are open.",
+                              detail: "Agents can search browsing history in the profiles you allow.",
                               isOn: Binding(get: { server.allowsHistory }, set: { server.allowsHistory = $0 }), enabled: on) {
                 AgentsArt.history
             }

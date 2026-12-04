@@ -782,6 +782,18 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         scheduleMemoryReclaim()
     }
 
+    /// Retire documents where an agent ran JavaScript. Keep the sidebar tabs and reopen visible pages normally.
+    func reloadTabsWithRevokedAgentScripts(_ revoked: (CraBrowser) -> Bool) {
+        let tabs = runtimes.values.filter { revoked($0.browser) }.map(\.tabID)
+        guard !tabs.isEmpty else { return }
+        let visible = visibleTabIDs
+        let focused = visibleTabID
+        for id in tabs { unload(id) }
+        if !Set(tabs).isDisjoint(with: visible) {
+            show(visible, focused: focused, focus: false, autoPictureInPicture: false)
+        }
+    }
+
     /// Slept pages beyond the window's budget close, oldest hidden first, a few a pass (RetainedPageBudget,
     /// #616): tab sleeping ended their renderers, but their browsers, hidden windows and thumbnails stayed for
     /// the whole session. A closed one loads again when shown, with its back/forward list, as a slept one does.

@@ -178,6 +178,7 @@ public struct MCPSettings: Codable, Equatable, Sendable {
     public var pageGlow = false
     /// nil follows the default, including newly created profiles. An explicit list grants only its saved IDs.
     public private(set) var allowedProfileKeys: Set<String>?
+    private var previousProfileKeys: Set<String>?
 
     public init(allowsScripts: Bool = false, allowsHistory: Bool = false, approvesAgents: Bool = false,
                 agents: [MCPAgent] = [], linger: MCPAgentPresence.Linger = .standard, pageGlow: Bool = false) {
@@ -190,7 +191,7 @@ public struct MCPSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case allowsScripts, allowsHistory, approvesAgents, agents, lingerSeconds, pageGlow, allowedProfileKeys
+        case allowsScripts, allowsHistory, approvesAgents, agents, lingerSeconds, pageGlow, allowedProfileKeys, previousProfileKeys
     }
 
     public func allowsProfile(_ id: UUID?) -> Bool {
@@ -198,12 +199,28 @@ public struct MCPSettings: Codable, Equatable, Sendable {
     }
 
     public mutating func setProfile(_ id: UUID?, allowed: Bool, profiles: [UUID]) {
-        let known = Set([CommandBarProfileScope.key(nil)] + profiles.map { CommandBarProfileScope.key($0) })
+        let known = Self.profileKeys(profiles)
         let key = CommandBarProfileScope.key(id)
-        guard known.contains(key) else { return }
+        guard known.contains(key), allowedProfileKeys != nil || !allowed else { return }
         var allowedKeys = (allowedProfileKeys ?? known).intersection(known)
         if allowed { allowedKeys.insert(key) } else { allowedKeys.remove(key) }
-        allowedProfileKeys = allowedKeys == known ? nil : allowedKeys
+        allowedProfileKeys = allowedKeys
+    }
+
+    public mutating func setAllProfiles(_ allowed: Bool, profiles: [UUID]) {
+        guard allowed != (allowedProfileKeys == nil) else { return }
+        if allowed {
+            previousProfileKeys = allowedProfileKeys
+            allowedProfileKeys = nil
+        } else {
+            let known = Self.profileKeys(profiles)
+            allowedProfileKeys = (previousProfileKeys ?? known).intersection(known)
+            previousProfileKeys = nil
+        }
+    }
+
+    private static func profileKeys(_ profiles: [UUID]) -> Set<String> {
+        Set([CommandBarProfileScope.key(nil)] + profiles.map { CommandBarProfileScope.key($0) })
     }
 
     /// The tools the user's answers leave off.
@@ -226,6 +243,8 @@ public struct MCPSettings: Codable, Equatable, Sendable {
         pageGlow = (try? c.decodeIfPresent(Bool.self, forKey: .pageGlow)) ?? false
         if c.contains(.allowedProfileKeys) {
             allowedProfileKeys = (try? c.decode(Set<String>.self, forKey: .allowedProfileKeys)) ?? []
+        } else if c.contains(.previousProfileKeys) {
+            previousProfileKeys = (try? c.decode(Set<String>.self, forKey: .previousProfileKeys)) ?? []
         }
     }
 
@@ -238,6 +257,7 @@ public struct MCPSettings: Codable, Equatable, Sendable {
         try c.encode(linger.rawValue, forKey: .lingerSeconds)
         try c.encode(pageGlow, forKey: .pageGlow)
         try c.encodeIfPresent(allowedProfileKeys?.sorted(), forKey: .allowedProfileKeys)
+        try c.encodeIfPresent(previousProfileKeys?.sorted(), forKey: .previousProfileKeys)
     }
 
     /// Missing or unreadable: nothing allowed, so every agent is asked again.

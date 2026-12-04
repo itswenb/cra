@@ -51,7 +51,7 @@ struct MCPAgentsTests {
         #expect(settings.allowsProfile(nil) && settings.allowsProfile(work))
         #expect(!settings.allowsProfile(personal) && !settings.allowsProfile(newProfile))
         settings.setProfile(personal, allowed: true, profiles: profiles)
-        #expect(settings.allowedProfileKeys == nil && settings.allowsProfile(newProfile))
+        #expect(settings.allowsProfile(personal) && !settings.allowsProfile(newProfile))
     }
 
     @Test func emptyAndMalformedProfileListsDenyAll() {
@@ -64,6 +64,23 @@ struct MCPAgentsTests {
         #expect(!stored.allowsProfile(nil) && !stored.allowsProfile(work))
         let malformed = MCPSettings.decode(Data(#"{"allowedProfileKeys":null,"agents":"broken"}"#.utf8))
         #expect(!malformed.allowsProfile(nil) && !malformed.allowsProfile(work))
+    }
+
+    @Test func allProfilesRemembersTheCustomSelectionAcrossLaunches() {
+        let work = UUID()
+        let personal = UUID()
+        let added = UUID()
+        var settings = MCPSettings()
+        settings.setAllProfiles(false, profiles: [work, personal])
+        #expect(settings.allowsProfile(nil) && settings.allowsProfile(work) && settings.allowsProfile(personal))
+        #expect(!settings.allowsProfile(added))
+        settings.setProfile(personal, allowed: false, profiles: [work, personal])
+        settings.setAllProfiles(true, profiles: [work, personal])
+        settings = MCPSettings.decode(settings.encoded())
+        #expect(settings.allowsProfile(personal) && settings.allowsProfile(added))
+        settings.setAllProfiles(false, profiles: [work, personal, added])
+        #expect(settings.allowsProfile(nil) && settings.allowsProfile(work))
+        #expect(!settings.allowsProfile(personal) && !settings.allowsProfile(added))
     }
 
     @Test(.bug("https://github.com/VictorKildahl/cra/discussions/862"))

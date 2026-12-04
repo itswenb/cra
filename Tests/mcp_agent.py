@@ -776,8 +776,21 @@ try:
           and "mcp_profile=allowed" in scoped_js(public_tab, "document.cookie"))
     check("older settings allow both profiles", {private_tab, windowless, public_tab}
           <= {t["id"] for t in value(again.tool("tabs_list"))})
+    pending_manifest = native_host.with_name("." + native_host.name + ".blocked")
+    pending_manifest.mkdir()
+    command("cra://debug?mcpProfileAccess=off&profile=all")
+    eventually(lambda: "could not block the agent host manifest" in (folder / "browser.log").read_text())
+    check("a failed connector pause leaves all profiles enabled",
+          "allowedProfileKeys" not in json.loads(mcp_json.read_text())
+          and json.loads(native_host.read_text()) == native_manifest)
+    pending_manifest.rmdir()
+    command("cra://debug?mcpProfileAccess=off&profile=all")
+    eventually(lambda: json.loads(native_host.read_text())["path"] == "/dev/null")
+    check("the first custom selection keeps existing profiles checked",
+          {private_tab, windowless, public_tab} <= {t["id"] for t in value(again.tool("tabs_list"))})
     value(again.tool("site_notes", action="set", tabId=private_tab, text="private fixture notes"))
     value(again.tool("site_notes", action="set", tabId=public_tab, text="allowed fixture notes"))
+    scoped_js(private_tab, "globalThis.craAgentDocumentMarker = true")
     command("cra://debug?mcpHistory=on")
     eventually(lambda: not failure(again.tool("history_search", query="private-profile-visit")))
     pending = []
@@ -857,11 +870,22 @@ try:
     eventually(lambda: public_tab in listed())
     command("cra://debug?mcpProfileAccess=on&profile=" + work_profile)
     eventually(lambda: private_tab in listed())
-    check("rechecking grants access to the normal tab again", value(again.tool("page_read", tabId=private_tab))["text"]
-          and eventually(lambda: json.loads(native_host.read_text()) == native_manifest)
+    eventually(lambda: ready(private_tab))
+    check("rechecking grants access to a fresh page in the same normal tab",
+          scoped_js(private_tab, "typeof globalThis.craAgentDocumentMarker") == "undefined"
+          and value(again.tool("page_read", tabId=private_tab))["text"]
           and windowless not in listed())
+    check("checking each profile keeps the native connector paused",
+          json.loads(native_host.read_text())["path"] == "/dev/null")
     command("cra://debug?mcpProfileAccess=off&profile=" + work_profile)
     eventually(lambda: private_tab not in listed())
+    command("cra://debug?mcpProfileAccess=on&profile=all")
+    eventually(lambda: private_tab in listed())
+    check("All profiles restores the shared native connector",
+          eventually(lambda: json.loads(native_host.read_text()) == native_manifest))
+    command("cra://debug?mcpProfileAccess=off&profile=all")
+    eventually(lambda: private_tab not in listed())
+    check("leaving All profiles restores the previous custom selection", public_tab in listed())
     again.close(); bystander.close()
     command("cra://debug?mcpApprovesAgents=on")
     command("cra://debug?quit=1")

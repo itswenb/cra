@@ -2259,13 +2259,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             if let scripts = dict["mcpScripts"] { MCPServer.shared.allowsScripts = scripts == "on"; return }
             // mcpApprovesAgents=on|off: Settings ▸ Agents ▸ Approve local agents without asking.
             if let approve = dict["mcpApprovesAgents"] { MCPServer.shared.approvesAgents = approve == "on"; return }
-            // mcpProfileAccess=on|off&profile=<UUID or default>: the profile checkbox in a test copy.
+            // mcpProfileAccess=on|off&profile=<UUID, default, or all>: Agents checkboxes in a test copy.
             if let access = dict["mcpProfileAccess"], let key = dict["profile"],
                ProcessInfo.processInfo.environment["CRA_COMMAND_FILE"] != nil,
                UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["mcpEnabled"] != nil,
                access == "on" || access == "off" {
-                let id = UUID(uuidString: key)
-                if key == "default" || id != nil { MCPServer.shared.setProfile(id, allowed: access == "on") }
+                if key == "all" {
+                    MCPServer.shared.setAllProfiles(access == "on")
+                } else {
+                    let id = UUID(uuidString: key)
+                    if key == "default" || id != nil { MCPServer.shared.setProfile(id, allowed: access == "on") }
+                }
                 return
             }
             // historyHas=<text>: how many of Cra's history entries have that text in their address (an incognito Peek's
