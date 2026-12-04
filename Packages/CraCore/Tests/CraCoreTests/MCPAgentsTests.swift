@@ -38,6 +38,34 @@ struct MCPAgentsTests {
         #expect(MCPSettings.decode(settings.encoded()) == settings)
     }
 
+    @Test func profileAccessDefaultsToAllAndKeepsExplicitChoicesByID() {
+        let work = UUID()
+        let personal = UUID()
+        let newProfile = UUID()
+        let profiles = [work, personal]
+        var settings = MCPSettings.decode(Data(#"{"allowsHistory":true}"#.utf8))
+        #expect(settings.allowsProfile(nil) && settings.allowsProfile(work) && settings.allowsProfile(personal))
+        settings.setProfile(personal, allowed: false, profiles: profiles)
+        settings = MCPSettings.decode(settings.encoded())
+        #expect(settings.allowsHistory)
+        #expect(settings.allowsProfile(nil) && settings.allowsProfile(work))
+        #expect(!settings.allowsProfile(personal) && !settings.allowsProfile(newProfile))
+        settings.setProfile(personal, allowed: true, profiles: profiles)
+        #expect(settings.allowedProfileKeys == nil && settings.allowsProfile(newProfile))
+    }
+
+    @Test func emptyAndMalformedProfileListsDenyAll() {
+        let work = UUID()
+        var settings = MCPSettings()
+        settings.setProfile(nil, allowed: false, profiles: [work])
+        settings.setProfile(work, allowed: false, profiles: [work])
+        let stored = MCPSettings.decode(settings.encoded())
+        #expect(stored.allowedProfileKeys == [])
+        #expect(!stored.allowsProfile(nil) && !stored.allowsProfile(work))
+        let malformed = MCPSettings.decode(Data(#"{"allowedProfileKeys":null,"agents":"broken"}"#.utf8))
+        #expect(!malformed.allowsProfile(nil) && !malformed.allowsProfile(work))
+    }
+
     @Test(.bug("https://github.com/VictorKildahl/cra/discussions/862"))
     func howLongTheAgentStaysIsKeptInMCPJSON() throws {
         // mcp.json from before the setting keeps its answers and gets the standard.

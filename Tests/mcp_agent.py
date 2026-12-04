@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--app", default="build/CraDev.app")
@@ -28,7 +29,33 @@ with (app / "Contents/Info.plist").open("rb") as file:
 folder = Path(tempfile.mkdtemp(prefix="cra-mcp-agent-", dir="/tmp"))
 profile = folder / "data"
 profile.mkdir()
-(profile / "settings.json").write_text(json.dumps({"hasSeenImportPrompt": True, "toolbarDefaultMigrated": True}))
+work_profile = str(uuid.uuid4()).upper()
+work_space_name = "Private Profile Space"
+sidebar = {"version": 1, "spaceOrder": [], "spaces": [], "items": [],
+           "profiles": [{"id": work_profile, "name": "Private Profile"}]}
+for title, profile_id in (("Personal", None), (work_space_name, work_profile)):
+    space_id = str(uuid.uuid4()).upper()
+    space = {"id": space_id, "title": title, "emoji": "", "createdAt": "2026-11-21T14:56:36Z"}
+    if profile_id:
+        space["profileID"] = profile_id
+    for kind in ("favorites", "pinned", "today"):
+        container = str(uuid.uuid4()).upper()
+        space[kind + "ContainerID"] = container
+        sidebar["items"].append({"id": container, "children": [], "isUnread": False, "createdAt": space["createdAt"],
+                                 "data": {"container": {"_0": {kind: {"spaceID": space_id}}}}})
+    sidebar["spaceOrder"].append(space_id)
+    sidebar["spaces"].append(space)
+(profile / "sidebar.json").write_text(json.dumps(sidebar))
+(profile / "settings.json").write_text(json.dumps({
+    "hasSeenImportPrompt": True, "toolbarDefaultMigrated": True,
+    "linkRoutes": [{"id": str(uuid.uuid4()).upper(), "match": "contains", "text": "mcp-profile-route",
+                    "destination": {"space": {"_0": sidebar["spaceOrder"][1]}}}],
+}))
+native_host = profile / "Chromium/NativeMessagingHosts/com.anthropic.claude_code_browser_extension.json"
+native_host.parent.mkdir(parents=True)
+native_manifest = {"name": native_host.stem, "description": "Synthetic test manifest", "path": str(folder / "unused-helper"),
+                   "type": "stdio", "allowed_origins": ["chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/"]}
+native_host.write_text(json.dumps(native_manifest))
 def current_launcher():
     buf = ctypes.create_string_buffer(4096)
     libproc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
@@ -75,8 +102,12 @@ def eventually(predicate, timeout=15):
         time.sleep(.1)
     raise AssertionError("Condition timed out")
 
+route_cookies = []
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if "mcp-profile-route" in self.path:
+            route_cookies.append(self.headers.get("Cookie", ""))
         name = self.path.split("?")[0].lstrip("/") or "agent.html"
         page = fixtures / name
         if not page.is_file():
@@ -723,11 +754,118 @@ try:
     check("another agent keeps working after Take Over", isinstance(value(bystander.tool("tabs_list")), list))
     again = Client()
     check("the stopped agent can connect again", isinstance(value(again.tool("tabs_list")), list))
+    # The same connection is kept while checking and unchecking a profile in Settings.
+    private_url = url + "/agent.html?private-profile-visit"
+    private_tab = value(again.tool("tab_open", url=private_url, space=work_space_name, select=True))["tabId"]
+    windowless = value(again.tool("tab_open", url=private_url, space=work_space_name, windowless=True))["tabId"]
+    public_url = url + "/agent.html?allowed-profile-visit"
+    public_tab = value(again.tool("tab_open", url=public_url, space="Personal"))["tabId"]
+    def ready(tab_id):
+        response = again.tool("page_wait", tabId=tab_id, selector="#name", state="visible", timeoutMs=1000)
+        return not failure(response)
+    for target in (private_tab, windowless, public_tab):
+        eventually(lambda: ready(target))
+    def scoped_js(tab_id, expression):
+        return value(again.tool("page_evaluate", tabId=tab_id, expression=expression))["result"].get("value")
+    scoped_js(private_tab, "document.cookie = 'mcp_profile=private; path=/'")
+    scoped_js(public_tab, "document.cookie = 'mcp_profile=allowed; path=/'")
+    check("an explicit windowless space uses its profile's session",
+          "mcp_profile=private" in scoped_js(windowless, "document.cookie")
+          and "mcp_profile=allowed" in scoped_js(public_tab, "document.cookie"))
+    check("older settings allow both profiles", {private_tab, windowless, public_tab}
+          <= {t["id"] for t in value(again.tool("tabs_list"))})
+    value(again.tool("site_notes", action="set", tabId=private_tab, text="private fixture notes"))
+    value(again.tool("site_notes", action="set", tabId=public_tab, text="allowed fixture notes"))
+    command("cra://debug?mcpHistory=on")
+    eventually(lambda: not failure(again.tool("history_search", query="private-profile-visit")))
+    pending = []
+    waiting = threading.Thread(target=lambda: pending.append(again.tool("page_wait", tabId=windowless, text="never present")))
+    waiting.start()
+    time.sleep(.2)
+    command("cra://debug?mcpProfileAccess=off&profile=" + work_profile)
+    waiting.join(timeout=5)
+    check("revocation cancels a pending windowless operation", bool(pending) and failure(pending[0]))
+    listed = lambda: {t["id"]: t for t in value(again.tool("tabs_list"))}
+    eventually(lambda: private_tab not in listed())
+    check("revocation hides private tabs and closes windowless pages", windowless not in listed() and public_tab in listed())
+    check("search omits private tabs", value(again.tool("tabs_search", query="private-profile-visit"))["count"] == 0)
+    check("direct IDs and batch cannot access private pages",
+          all(failure(again.tool(name, tabId=private_tab, **args)) for name, args in (
+              ("page_read", {}), ("page_snapshot", {}), ("page_evaluate", {"expression": "document.title"}),
+              ("page_batch", {"steps": [{"tool": "page_read", "arguments": {}}]}),
+              ("tab_show", {}), ("tab_update", {"title": "Changed"}), ("tab_close", {}))))
+    check("revoked windowless transfers are unavailable",
+          failure(again.tool("page_download", tabId=windowless, url=private_url)))
+    check("open, split, move and folder destinations require access",
+          all(failure(again.tool(name, **args)) for name, args in (
+              ("tab_open", {"url": public_url, "space": work_space_name}),
+              ("tab_open", {"url": public_url, "space": work_space_name, "windowless": True}),
+              ("tab_open", {"url": public_url, "splitWith": private_tab, "select": True}),
+              ("tab_move", {"tabId": public_tab, "space": work_space_name}),
+              ("tab_move", {"tabId": public_tab, "section": "pinned", "after": private_tab}),
+              ("folder_create", {"name": "work folder", "space": work_space_name}),
+              ("folder_create", {"name": "work folder", "space": "Personal", "tabIds": [public_tab, private_tab]}))))
+    check("denied destinations do not partly move a tab", listed()[public_tab]["section"] == "today")
+    error = failure(again.tool("tab_open", url=public_url, space="No such space"))
+    check("space errors list only allowed spaces", "Personal" in error and work_space_name not in error, error)
+    fallback = value(again.tool("tab_open", url=url + "/agent.html?profile-fallback"))["tabId"]
+    check("implicit open falls back to an allowed space", listed()[fallback]["space"] == "Personal")
+    value(again.tool("tab_close", tabId=fallback))
+    route_url = url + "/agent.html?mcp-profile-route"
+    scoped_js(public_tab, """(() => {
+        const link = document.createElement('a');
+        link.id = 'routed-profile-link';
+        link.target = '_blank';
+        link.href = %s;
+        link.textContent = 'Routed profile';
+        document.body.prepend(link);
+    })()""" % json.dumps(route_url))
+    value(again.tool("page_click", tabId=public_tab, selector="#routed-profile-link"))
+    routed = eventually(lambda: next((t for t in listed().values() if t["url"] == route_url), None))
+    check("an agent link does not route into an excluded profile",
+          routed["space"] == "Personal" and eventually(lambda: route_cookies)
+          and all("mcp_profile=allowed" in cookie for cookie in route_cookies), route_cookies)
+    value(again.tool("tab_close", tabId=routed["id"]))
+    check("notes are scoped even for the same site",
+          failure(again.tool("site_notes", action="get", tabId=private_tab, site=url))
+          and value(again.tool("site_notes", action="get", tabId=public_tab))["notes"] == "allowed fixture notes"
+          and value(again.tool("page_snapshot", tabId=public_tab))["notes"]["text"] == "allowed fixture notes")
+    public_history = eventually(lambda: value(again.tool("history_search", query="allowed-profile-visit"))["entries"])
+    check("history comes only from allowed profiles",
+          any(row["url"] == public_url for row in public_history)
+          and value(again.tool("history_search", query="private-profile-visit"))["count"] == 0)
+    check("the shared native connector is blocked while profiles are limited",
+          eventually(lambda: json.loads(native_host.read_text())["path"] == "/dev/null"))
+
+    upload_tab = value(again.tool("tab_open", url=url + "/transfers.html"))["tabId"]
+    value(again.tool("page_wait", tabId=upload_tab, selector="#upload", state="visible"))
+    alias = folder / "data-alias"
+    alias.symlink_to(profile, target_is_directory=True)
+    check("a file upload cannot read Cra's data through a directory alias",
+          "Cra's data folders" in failure(again.tool("page_upload", tabId=upload_tab, selector="#upload",
+                                                   paths=[str(alias / "settings.json")])))
+    value(again.tool("tab_close", tabId=upload_tab))
+
+    command("cra://debug?mcpProfileAccess=off&profile=default")
+    eventually(lambda: listed() == {})
+    check("all profiles can be unchecked", value(again.tool("history_search"))["count"] == 0
+          and failure(again.tool("tab_open", url=public_url))
+          and failure(again.tool("site_notes", action="list")))
+    command("cra://debug?mcpProfileAccess=on&profile=default")
+    eventually(lambda: public_tab in listed())
+    command("cra://debug?mcpProfileAccess=on&profile=" + work_profile)
+    eventually(lambda: private_tab in listed())
+    check("rechecking grants access to the normal tab again", value(again.tool("page_read", tabId=private_tab))["text"]
+          and eventually(lambda: json.loads(native_host.read_text()) == native_manifest)
+          and windowless not in listed())
+    command("cra://debug?mcpProfileAccess=off&profile=" + work_profile)
+    eventually(lambda: private_tab not in listed())
     again.close(); bystander.close()
     command("cra://debug?mcpApprovesAgents=on")
     command("cra://debug?quit=1")
     check("Cra quits cleanly after saving MCP settings", process.wait(timeout=20) == 0)
     check("pending MCP settings flush before exit", json.loads(mcp_json.read_text()).get("approvesAgents") is True)
+    check("profile access selection is persisted", json.loads(mcp_json.read_text()).get("allowedProfileKeys") == ["default"])
     print("ALL " + str(len(checks)) + " CHECKS PASSED", flush=True)
 finally:
     if process.poll() is None:

@@ -18,10 +18,11 @@ import Foundation
 /// installed in a browser's folder links only then too. MCPServer links again when that changes;
 /// turned off, the connection Claude Code already had ends too.
 enum NativeMessagingHosts {
-    static func link(into profileRoot: URL) {
+    static func link(into profileRoot: URL, limitsProfiles: Bool) {
         let fm = FileManager.default
         let dest = profileRoot.appendingPathComponent("NativeMessagingHosts", isDirectory: true)
         try? fm.createDirectory(at: dest, withIntermediateDirectories: true)
+        fenceAgentHost(in: dest, limitsProfiles: limitsProfiles)
         let ownLinks = ((try? fm.contentsOfDirectory(atPath: dest.path)) ?? []).map { dest.appendingPathComponent($0) }
             .filter { (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true }
         let imported = importedBrowsers(migratingFrom: ownLinks)
@@ -34,7 +35,7 @@ enum NativeMessagingHosts {
         // First source wins: Chrome is where every app installs, the rest fill gaps. Claude Code installs its manifest
         // into Chrome's, Arc's and other browsers' folders, so it is left out here too while Allow local agents to
         // control Cra is off (KnownNativeHosts.leftOut).
-        let localAgents = UserDefaults.standard.bool(forKey: "mcpEnabled")
+        let localAgents = !limitsProfiles && UserDefaults.standard.bool(forKey: "mcpEnabled")
         let skipped = excluded.union(KnownNativeHosts.leftOut(localAgents: localAgents))
         let folders = OtherBrowserData.nativeMessagingFolders(browsers, imported: imported, system: systemFolders)
         for dir in folders.map({ URL(fileURLWithPath: $0, isDirectory: true) }) {
@@ -63,21 +64,77 @@ enum NativeMessagingHosts {
         }
     }
 
-    /// Settings ▸ Agents ▸ Allow local agents to control Cra changed (MCPServer): links again off the main thread, which
-    /// never waits on disk (docs/reviewing.md), one change after another, so what the last change left is what stays
-    /// linked. Then the helpers of a host whose manifest went end. Turned off, the second look 2 s later waits on `clock`
-    /// (the app's), set here as the switch changes, and runs on the queue after the first.
+    /// Rebuild links on the utility queue in settings order. Stop helpers for hosts that were removed,
+    /// then check again after Chromium has had time to finish launching any helpers already on their way.
     @MainActor
-    static func relink(into profileRoot: URL, clock: Scheduler) {
+    static func relink(into profileRoot: URL, limitsProfiles: Bool, clock: Scheduler) {
         relinkQueue.async {
-            link(into: profileRoot)
-            endHelpersOfUnlinkedHosts(in: profileRoot, signal: SIGTERM)
+            link(into: profileRoot, limitsProfiles: limitsProfiles)
+            endHelpersOfUnlinkedHosts(in: profileRoot, limitsProfiles: limitsProfiles, signal: SIGTERM)
         }
-        guard !UserDefaults.standard.bool(forKey: "mcpEnabled") else { return }
-        clock.after(2) { relinkQueue.async { endHelpersOfUnlinkedHosts(in: profileRoot, signal: SIGKILL) } }
+        guard limitsProfiles || !UserDefaults.standard.bool(forKey: "mcpEnabled") else { return }
+        clock.after(2) {
+            let limited = MCPServer.shared.limitsProfiles
+            relinkQueue.async { endHelpersOfUnlinkedHosts(in: profileRoot, limitsProfiles: limited, signal: SIGKILL) }
+        }
     }
 
     private static let relinkQueue = DispatchQueue(label: "dk.kildahl.cra.native-messaging-hosts", qos: .utility)
+
+    /// Fence just the shared agent host before returning from the first unchecked profile.
+    static func revokeAgentHost(in profileRoot: URL) {
+        relinkQueue.sync {
+            let dest = profileRoot.appendingPathComponent("NativeMessagingHosts", isDirectory: true)
+            fenceAgentHost(in: dest, limitsProfiles: true)
+            endHelpersOfUnlinkedHosts(in: profileRoot, limitsProfiles: true, signal: SIGKILL)
+        }
+    }
+
+    // The native connector is shared by Chromium profiles. Shadow any system-wide manifest with a
+    // non-executable host while the allowlist is in use, and preserve a manually installed manifest.
+    private static var fencedHelperPaths: Set<String> = []
+    private static func fenceAgentHost(in directory: URL, limitsProfiles: Bool) {
+        let fm = FileManager.default
+        let host = KnownNativeHosts.claudeCode
+        let file = directory.appendingPathComponent(host.fileName)
+        let backup = directory.appendingPathComponent("." + host.fileName + ".profile-access")
+        let blocked = host.manifest(path: "/dev/null")
+        let current = try? Data(contentsOf: file)
+        if limitsProfiles {
+            guard current != blocked else { return }
+            if let current,
+               let manifest = (try? JSONSerialization.jsonObject(with: current)) as? [String: Any],
+               let helper = manifest["path"] as? String, helper.hasPrefix("/") {
+                fencedHelperPaths.insert(realPath(helper))
+            }
+            if (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true, let current,
+               !fm.fileExists(atPath: backup.path) {
+                do {
+                    try current.write(to: backup, options: .atomic)
+                    if let mode = (try? fm.attributesOfItem(atPath: file.path))?[.posixPermissions] {
+                        try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: backup.path)
+                    }
+                }
+                catch { CraLog.note("native messaging: could not preserve the agent host manifest"); return }
+            }
+            // Rename over the manifest itself, without writing through a link into another browser.
+            let pending = directory.appendingPathComponent("." + host.fileName + ".blocked")
+            do {
+                try blocked.write(to: pending, options: .atomic)
+                if rename(pending.path, file.path) != 0 {
+                    try? fm.removeItem(at: pending)
+                    CraLog.note("native messaging: could not block the agent host manifest")
+                }
+            } catch { CraLog.note("native messaging: could not block the agent host manifest") }
+        } else if current == blocked {
+            if fm.fileExists(atPath: backup.path) {
+                if rename(backup.path, file.path) != 0 { CraLog.note("native messaging: could not restore the agent host manifest") }
+            } else {
+                try? fm.removeItem(at: file)
+            }
+        }
+        if !limitsProfiles { fencedHelperPaths.removeAll() }
+    }
 
     /// Taking Claude Code's manifest away stops only new connections: the helper Chromium had started for the Claude in
     /// Chrome extension kept its connection, so the extension and Claude Code kept working in Cra's pages with the
@@ -85,12 +142,18 @@ enum NativeMessagingHosts {
     /// (KnownNativeHosts.helpersToEnd) as Chromium ends one itself: SIGTERM, and SIGKILL 2 s later if it is still there
     /// (`relink` times the second look). Chromium sees the helper exit and disconnects the extension's port, and its next
     /// connectNative finds no host. Each look reads the setting as it runs, so one turned on again in between ends nothing.
-    private static func endHelpersOfUnlinkedHosts(in profileRoot: URL, signal: Int32) {
+    private static func endHelpersOfUnlinkedHosts(in profileRoot: URL, limitsProfiles: Bool, signal: Int32) {
         let dest = profileRoot.appendingPathComponent("NativeMessagingHosts", isDirectory: true)
-        let linked = Set((try? FileManager.default.contentsOfDirectory(atPath: dest.path)) ?? [])
+        var linked = Set((try? FileManager.default.contentsOfDirectory(atPath: dest.path)) ?? [])
+        if limitsProfiles { linked.remove(KnownNativeHosts.claudeCode.fileName) }
         let children = childProcesses().compactMap { pid in workingFolder(of: pid).map { (pid: pid, folder: $0) } }
-        let helpers = KnownNativeHosts.helpersToEnd(children: children, linked: linked,
-                                                    localAgents: UserDefaults.standard.bool(forKey: "mcpEnabled"), realPath: realPath)
+        var helpers = Set(KnownNativeHosts.helpersToEnd(children: children, linked: linked,
+                                                       localAgents: !limitsProfiles && UserDefaults.standard.bool(forKey: "mcpEnabled"), realPath: realPath))
+        if limitsProfiles, !fencedHelperPaths.isEmpty {
+            for (pid, _) in children {
+                if let path = MCPPeer.path(of: pid), fencedHelperPaths.contains(realPath(path)) { helpers.insert(pid) }
+            }
+        }
         guard !helpers.isEmpty else { return }
         for pid in helpers { kill(pid, signal) }
         CraLog.note("native messaging: \(signal == SIGTERM ? "ended" : "killed") \(helpers.count) helper(s) of a host that needs Allow local agents to control Cra")
@@ -125,12 +188,14 @@ enum NativeMessagingHosts {
     /// The person started an import from `source`: Cra may read its folder from now on, so its
     /// manifests link at once (Chromium reads them each time an extension connects) and at
     /// every launch after. The link runs on the queue `relink` uses, so it never runs beside one.
+    @MainActor
     static func recordImport(from source: ImportSource, into profileRoot: URL) {
         let before = importedBrowsers()
         let after = before.adding(source.id)
         guard after != before else { return }
         save(after)
-        relinkQueue.async { link(into: profileRoot) }
+        let limitsProfiles = MCPServer.shared.limitsProfiles
+        relinkQueue.async { link(into: profileRoot, limitsProfiles: limitsProfiles) }
     }
 
     /// The browsers imported from. Cra from before #757 had no such file and linked every

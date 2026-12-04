@@ -57,7 +57,7 @@ MainActor.assumeIsolated {
         ProfileCleanup.run()
     }
 
-    NativeMessagingHosts.link(into: AppPaths.chromiumCache)
+    NativeMessagingHosts.link(into: AppPaths.chromiumCache, limitsProfiles: MCPServer.shared.limitsProfiles)
 
     let extensions = ExtensionStore.loadList(profileIsFree: profileIsFree)
     var paths = extensions.paths

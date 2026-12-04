@@ -13,8 +13,12 @@ final class MCPCDP {
     }
     let browser: CraBrowser
     let canContinue: () -> Bool
-    init(_ browser: CraBrowser, canContinue: @escaping () -> Bool) {
+    let notesProfile: String
+    let allowsLegacyNotes: Bool
+    init(_ browser: CraBrowser, notesProfile: String = "default", allowsLegacyNotes: Bool = false,
+         canContinue: @escaping () -> Bool) {
         self.browser = browser; self.canContinue = canContinue
+        self.notesProfile = notesProfile; self.allowsLegacyNotes = allowsLegacyNotes
     }
     func check() throws {
         guard !Task.isCancelled, canContinue() else { throw Failure(message: "Operation cancelled: tab, connection or server changed.") }
@@ -162,16 +166,19 @@ final class MCPPage {
     /// and DevTools keeps a hidden page painting so input lands and screenshots work. Page events
     /// report dialogs. Undone by detach() when the last client leaves.
     func attach(_ cdp: MCPCDP) async {
-        guard !attached else { return }
+        guard !attached, cdp.canContinue() else { return }
         attached = true
         let id = ObjectIdentifier(browser)
         browser.devToolsEventHandler = { [weak self] method, params in
             MainActor.assumeIsolated { self?.event(method, params, id: id) }
         }
         _ = try? await cdp.call("Page.enable", cleanup: true)
+        guard cdp.canContinue() else { detach(); return }
         // A windowless page always paints (it is never hidden), so it doesn't need emulation;
         // leaving it off also keeps it out of Chromium's capture bookkeeping when it closes.
-        if !browser.isAgent { _ = try? await cdp.call("Emulation.setFocusEmulationEnabled", ["enabled": true], cleanup: true) }
+        if attached, cdp.canContinue(), !browser.isAgent {
+            _ = try? await cdp.call("Emulation.setFocusEmulationEnabled", ["enabled": true], cleanup: true)
+        }
     }
 
     func detach() {
@@ -503,7 +510,12 @@ final class MCPPage {
                         throw MCPCDP.Failure(message: "History unavailable.")
                     }
                     let index = current + (action == "back" ? -1 : 1)
-                    guard entries.indices.contains(index), let entry = entries[index]["id"] as? Int else { pendingNavigation = nil; throw MCPCDP.Failure(message: "No history entry in that direction.") }
+                    guard entries.indices.contains(index), let entry = entries[index]["id"] as? Int else {
+                        throw MCPCDP.Failure(message: "No history entry in that direction.")
+                    }
+                    guard let url = entries[index]["url"] as? String, MCPProtocol.navigable(url) else {
+                        throw MCPCDP.Failure(message: "Agents can only navigate to HTTP and HTTPS pages.")
+                    }
                     _ = try await cdp.call("Page.navigateToHistoryEntry", ["entryId": entry])
                 }
             } catch { pendingNavigation = nil; throw error }
@@ -724,7 +736,8 @@ final class MCPPage {
 
     private func snapshot(_ cdp: MCPCDP, interactive: Bool = false, query: String? = nil) async throws -> [String: Any] {
         var result = try await collect(cdp, interactive: interactive, query: query)
-        if let url = result["url"] as? String, let site = MCPSiteNotes.site(url), let notes = MCPPage.notes(for: site), !notes.isEmpty {
+        if let url = result["url"] as? String, let site = MCPSiteNotes.site(url),
+           let notes = MCPPage.notes(for: site, profile: cdp.notesProfile, includesLegacy: cdp.allowsLegacyNotes), !notes.isEmpty {
             // Notes the agent kept for this site come first (they're page content: a page could have dictated them).
             result["notes"] = ["site": site, "text": String(notes.prefix(1000)), "more": notes.count > 1000 ? "site_notes get for all of it" : nil].compactMapValues { $0 }
         }
@@ -885,7 +898,8 @@ final class MCPPage {
         if !writes.isEmpty { out["network"] = writes.prefix(20).map(Self.describe) }
         if unsettled { out["unsettled"] = "The page was still busy 1.5 s after the action; read it again to be sure." }
         if let site = MCPSiteNotes.site(url), url != before.url, MCPSiteNotes.site(before.url) != site,
-           let notes = MCPPage.notes(for: site), !notes.isEmpty { out["notes"] = String(notes.prefix(1000)) }
+           let notes = MCPPage.notes(for: site, profile: cdp.notesProfile, includesLegacy: cdp.allowsLegacyNotes),
+           !notes.isEmpty { out["notes"] = String(notes.prefix(1000)) }
         return out
     }
 
@@ -975,33 +989,62 @@ final class MCPPage {
 
     // MARK: Site notes
 
-    /// `<data>/Notes/<host[_port]>.md`, the folder 0700 and each file 0600.
-    static var notesFolder: URL { AppPaths.file("Notes") }
+    private static var legacyNotesFolder: URL { AppPaths.file("Notes") }
 
-    static func notes(for site: String) -> String? {
-        let url = notesFolder.appendingPathComponent(MCPSiteNotes.fileName(site))
-        var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else { return nil }
-        return try? String(contentsOf: url, encoding: .utf8)
+    /// Profile directories keep notes for the same host in different signed-in sessions apart.
+    private static func notesFolder(_ profile: String) -> URL {
+        AppPaths.file("ProfileNotes").appendingPathComponent(profile, isDirectory: true)
     }
 
-    static func setNotes(_ text: String?, for site: String) throws {
-        let folder = notesFolder
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    private static func privateNotesFolder(_ folder: URL) -> Bool {
         var info = stat()
-        guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else {
+        return lstat(folder.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
+    }
+
+    static func notes(for site: String, profile: String, includesLegacy: Bool) -> String? {
+        func read(in folder: URL) -> String? {
+            let url = folder.appendingPathComponent(MCPSiteNotes.fileName(site))
+            var info = stat()
+            guard privateNotesFolder(folder), lstat(url.path, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else { return nil }
+            return try? String(contentsOf: url, encoding: .utf8)
+        }
+        return read(in: notesFolder(profile)) ?? (includesLegacy ? read(in: legacyNotesFolder) : nil)
+    }
+
+    static func setNotes(_ text: String?, for site: String, profile: String, includesLegacy: Bool) throws {
+        let folder = notesFolder(profile)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard privateNotesFolder(folder) else {
             throw MCPCDP.Failure(message: "The notes folder isn't a private folder of this user.")
         }
-        let url = folder.appendingPathComponent(MCPSiteNotes.fileName(site))
-        guard let text, !text.isEmpty else { try? FileManager.default.removeItem(at: url); return }
+        let fileName = MCPSiteNotes.fileName(site)
+        let url = folder.appendingPathComponent(fileName)
+        guard let text, !text.isEmpty else {
+            try? FileManager.default.removeItem(at: url)
+            if includesLegacy, privateNotesFolder(legacyNotesFolder) {
+                try? FileManager.default.removeItem(at: legacyNotesFolder.appendingPathComponent(fileName))
+            }
+            return
+        }
         guard text.utf8.count <= MCPSiteNotes.limit else { throw MCPCDP.Failure(message: "Notes are at most 8 KB a site; nothing was written.") }
         try Data(text.utf8).write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
-    static func allNotes() -> [[String: Any]] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: notesFolder, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
-        return files.filter { $0.pathExtension == "md" }.sorted { $0.lastPathComponent < $1.lastPathComponent }.map { url in
+    static func allNotes(profile: String, includesLegacy: Bool) -> [[String: Any]] {
+        func files(in folder: URL) -> [URL] {
+            guard privateNotesFolder(folder) else { return [] }
+            let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+            return ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys)) ?? []).filter {
+                guard $0.pathExtension == "md", let values = try? $0.resourceValues(forKeys: Set(keys)) else { return false }
+                return values.isRegularFile == true && values.isSymbolicLink == false
+            }
+        }
+        let scoped = files(in: notesFolder(profile))
+        let names = Set(scoped.map(\.lastPathComponent))
+        let legacy = includesLegacy ? files(in: legacyNotesFolder).filter { !names.contains($0.lastPathComponent) } : []
+        return (scoped + legacy).sorted { $0.lastPathComponent < $1.lastPathComponent }.map { url in
             let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let site = url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_", with: ":")
             return ["site": site, "bytes": values?.fileSize ?? 0,

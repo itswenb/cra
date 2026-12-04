@@ -2901,10 +2901,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     func browserManagerOpenLinkInSplit(_ url: String, fromTab tabID: UUID) {
         // cra:// is Cra's scripting scheme; a page must not drive it.
         if url.isEmpty || url.lowercased().hasPrefix("cra:") || store.item(tabID) == nil { return }
-        guard store.openLinkInSplit(url, from: tabID, window: windowID) != nil else {
+        if browsers.hasLimitedAgentAccess(tabID) {
+            guard let sid = store.spaceID(ofItem: tabID, window: windowID), MCPProtocol.navigable(url),
+                  MCPServer.shared.allowsSpace(sid, store: store), MCPServer.shared.allowsProfile(store.profileID(item: tabID)) else { return }
+        }
+        guard let pane = store.openLinkInSplit(url, from: tabID, window: windowID) else {
             showToast("Cannot Add New Pane")
             return
         }
+        browsers.inheritAgentRouting(from: tabID, to: pane.id)
         refresh()
     }
 

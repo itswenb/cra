@@ -96,6 +96,7 @@ enum AppLinkPrompt {
     /// refused) and must not load or open a tab. Without a click (`userGesture`) nothing opens.
     @discardableResult
     static func handle(_ url: String, from browser: CraBrowser, userGesture: Bool) -> Bool {
+        if AppLinks.kind(of: url) != .page, MCPServer.shared.isRestrictedAgentBrowser(browser) { return true }
         // The gallery's Open in Cra, clicked in Cra itself: no "Open Cra?" first, straight to the
         // question about the boost. Without a click nothing is asked.
         if BoostInstall.isBoostLink(url) {

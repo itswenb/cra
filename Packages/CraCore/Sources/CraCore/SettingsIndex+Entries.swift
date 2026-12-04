@@ -78,6 +78,7 @@ extension SettingsIndex {
         SettingsEntry(tab: .max, section: "", title: "Tidy Downloads", detail: "Keep your many files more organized with smartly renamed downloads — and make them a little easier to find later.", marked: true),
         SettingsEntry(tab: .max, section: "", title: "5-Second Previews", detail: "Instant summaries appear when you hover over links on certain websites (Google results, X and Hacker News). Or hold Shift while hovering to preview any link.", marked: true),
         SettingsEntry(tab: .agents, section: "", title: "Connect an agent", detail: "", marked: true),
+        SettingsEntry(tab: .agents, section: "", title: "Profiles agents can access", detail: "", marked: true),
         SettingsEntry(tab: .agents, section: "", title: "What agents may do", detail: "", marked: true),
         SettingsEntry(tab: .agents, section: "What agents may do", title: "Allow local agents to control Cra", detail: "", marked: false),
         SettingsEntry(tab: .agents, section: "What agents may do", title: "Let agents run JavaScript in pages", detail: "A script can read anything a page holds, including passwords Cra fills in.", marked: true),

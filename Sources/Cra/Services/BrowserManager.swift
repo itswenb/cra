@@ -2378,7 +2378,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     }
 
     func browser(_ browser: CraBrowser, requestsWindowWithURL url: String, kind: CraLinkWindow) {
-        guard let id = tabID(of: browser) else { return }
+        guard let id = tabID(of: browser), !hasLimitedAgentAccess(id) else { return }
         delegate?.browserManagerOpenLink(url, in: kind, space: store.spaceID(ofItem: id), fromIncognito: browser.isIncognito)
     }
 
@@ -2413,6 +2413,23 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         store.space(sid) != nil && !store.isStandalone(space: sid)
     }
 
+    func hasLimitedAgentAccess(_ source: UUID) -> Bool {
+        let agents = MCPServer.shared
+        return agents.limitsProfiles && agents.isAgentRouted(source)
+    }
+
+    /// A renderer action can create a new tab or redirect later, after the MCP call has finished.
+    private func allowsAgentLink(from source: UUID?, to space: UUID, url: String) -> Bool {
+        guard let source, hasLimitedAgentAccess(source) else { return true }
+        let agents = MCPServer.shared
+        return MCPProtocol.navigable(url) && agents.allowsProfile(store.profileID(item: source))
+            && agents.allowsSpace(space, store: store)
+    }
+
+    func inheritAgentRouting(from source: UUID?, to tab: UUID) {
+        if let source, MCPServer.shared.isAgentRouted(source) { MCPServer.shared.markAgentRouted(tab, store: store) }
+    }
+
     /// Air Traffic Control for a new tab whose address changed (#868): a redirect to a routed address moves
     /// it to the route's space. The window goes along only when the tab is still the one it shows; one the
     /// user has left (or opened behind) moves on its own and is marked unread, as a link opened behind is.
@@ -2428,7 +2445,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
             isInFront: store.selectedTabID(window: windowID) == id,
             state: &state,
             routes: store.settings.linkRoutes,
-            spaceAvailable: { self.isRouteSpaceAvailable($0) },
+            spaceAvailable: { self.isRouteSpaceAvailable($0) && self.allowsAgentLink(from: id, to: $0, url: url) },
             now: clock.now
         )
         redirectStates[id] = state.isTransient ? state : nil
@@ -2443,7 +2460,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         let profileChanged = store.profilePath(item: id) != oldProfile
         guard profileChanged || follow else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.store.item(id)?.isTab == true else { return }
+            guard let self, self.store.item(id)?.isTab == true,
+                  self.allowsAgentLink(from: id, to: targetSpace, url: url) else { return }
             // A route to a space on another profile reopens the page there.
             self.pruneMissingTabs()
             if follow {
@@ -2462,7 +2480,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         let incognito = source.flatMap { runtimes[$0]?.browser.isIncognito ?? store.isIncognito(item: $0) } ?? false
         let standalone = incognito || store.isStandalone(window: windowID) || store.isStandalone(space: space)
         return store.settings.space(forLinkURL: url, currentSpaceID: space, isStandalone: standalone,
-                                    spaceAvailable: { self.isRouteSpaceAvailable($0) })
+                                    spaceAvailable: { self.isRouteSpaceAvailable($0) && self.allowsAgentLink(from: source, to: $0, url: url) })
     }
 
     /// A link that asks for a new tab, from `source`'s page or from a Peek over it (#202): a
@@ -2478,11 +2496,13 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         if url.lowercased().hasPrefix("cra:") { return }
         let sourceSpace = sourceSpace ?? source.flatMap { store.spaceID(ofItem: $0) }
         let effectiveSourceSpace = sourceSpace ?? store.focusedSpaceID(window: windowID)
+        guard allowsAgentLink(from: source, to: effectiveSourceSpace, url: url) else { return }
         let sourceIncognito = source.flatMap { runtimes[$0]?.browser.isIncognito ?? store.isIncognito(item: $0) } ?? false
         let standalone = sourceIncognito || store.isStandalone(window: windowID) || store.isStandalone(space: effectiveSourceSpace)
         if let targetSpace = linkRouteSpace(url, from: source, sourceSpace: effectiveSourceSpace) {
             let tab = store.createTab(url: url, in: targetSpace, select: !background,
                                       parent: nil, index: nil, window: windowID, referrer: source)
+            inheritAgentRouting(from: source, to: tab.id)
             if background {
                 store.markUnread(tab.id, true)
                 loadBehind(tab.id)  // load it so the title and favicon fill in
@@ -2502,6 +2522,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         }
         let tab = store.createTab(url: url, in: sourceSpace, select: !background,
                                   parent: slot?.parent, index: slot?.index, window: windowID, referrer: source)
+        inheritAgentRouting(from: source, to: tab.id)
         if background, !standalone, grouped == nil, let source { store.linkOpenedUngrouped(tab.id, from: source) }
         if !standalone {
             beginRedirectRouting(for: tab.id, space: effectiveSourceSpace)
@@ -2516,6 +2537,9 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     func browser(_ browser: CraBrowser, popupHostForURL url: String, inBackground background: Bool) -> CraBrowser? {
         if url.lowercased().hasPrefix("cra:") { return nil }
         let source = tabID(of: browser)
+        let sourceSpace = source.flatMap { store.spaceID(ofItem: $0) }
+        let effectiveSourceSpace = sourceSpace ?? store.focusedSpaceID(window: windowID)
+        guard allowsAgentLink(from: source, to: effectiveSourceSpace, url: url) else { return nil }
         // The page opened a pop-up Chromium blocked before (a shared folder's next click): the
         // blocked pop-ups button no longer offers it (#357).
         if let source, runtimes[source]?.blockedPopups.markOpened(url: url) == true { delegate?.browserManagerDidUpdate(source) }
@@ -2523,17 +2547,19 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         // beside it, the opened page keeping its opener as a tab's does (#498).
         if background, let source, middleClickMakesPane(url, in: browser, tab: source),
            let pane = store.openLinkInSplit(url, from: source, window: windowID) {
+            inheritAgentRouting(from: source, to: pane.id)
             let host = makePopupHost(for: pane.id, opener: browser)
             show(pane.id, focus: true)
             return host
         }
-        let sourceSpace = source.flatMap { store.spaceID(ofItem: $0) }
-        let effectiveSourceSpace = sourceSpace ?? store.focusedSpaceID(window: windowID)
         let standalone = browser.isIncognito || store.isStandalone(window: windowID) || store.isStandalone(space: effectiveSourceSpace)
         if let targetSpace = store.settings.space(forLinkURL: url, currentSpaceID: effectiveSourceSpace,
-                                                  isStandalone: standalone, spaceAvailable: { self.isRouteSpaceAvailable($0) }) {
+                                                  isStandalone: standalone, spaceAvailable: {
+            self.isRouteSpaceAvailable($0) && self.allowsAgentLink(from: source, to: $0, url: url)
+        }) {
             let tab = store.createTab(url: url, in: targetSpace, select: !background, parent: nil, index: nil,
                                       window: windowID, referrer: source)
+            inheritAgentRouting(from: source, to: tab.id)
             if store.profilePath(space: targetSpace) != browser.profilePath {
                 // Returning nil lets PageHost::Adopt close the source-profile WebContents cleanly so
                 // mismatched profiles are never paired (#868).
@@ -2573,6 +2599,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         }
         let tab = store.createTab(url: url, in: sourceSpace, select: !background, parent: slot?.parent, index: slot?.index,
                                   window: windowID, referrer: source)
+        inheritAgentRouting(from: source, to: tab.id)
         if background, !standalone, grouped == nil, let source { store.linkOpenedUngrouped(tab.id, from: source) }
         if !standalone {
             beginRedirectRouting(for: tab.id, space: effectiveSourceSpace)
@@ -2826,14 +2853,14 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
 
     func browser(_ browser: CraBrowser, opensPeekForURL url: String, shiftClick: Bool, newTab: Bool) -> Bool {
         // Incognito pages peek too, as in Arc; the Peek is on their off-the-record profile (#907).
-        guard let id = tabID(of: browser) else { return false }
+        guard let id = tabID(of: browser), !hasLimitedAgentAccess(id) else { return false }
         return delegate?.browserManagerOpensPeek(url: url, fromTab: id, pageURL: browser.currentURL, shiftClick: shiftClick, newTab: newTab) ?? false
     }
 
     /// Arc's ⌥⌘-click (Settings ▸ Links, #373): a link clicked with ⌥⌘ opens in a Little Window when the switch is
     /// on. The keys are the click's (LittleWindowTrigger); otherwise the click stays Chromium's (Split View).
     func browser(_ browser: CraBrowser, opensLittleWindowForURL url: String, clickModifiers: UInt, clickAge: TimeInterval) -> Bool {
-        guard let id = tabID(of: browser), !browser.isIncognito,
+        guard let id = tabID(of: browser), !browser.isIncognito, !hasLimitedAgentAccess(id),
               LittleWindowTrigger.opens(url, clickModifiers: clickModifiers, clickAge: clickAge,
                                         enabled: store.settings.littleWindowOnOptionCommandClick)
         else { return false }

@@ -176,6 +176,8 @@ public struct MCPSettings: Codable, Equatable, Sendable {
     /// The page an agent controls glows softly from its edges (Settings ▸ Agents, MCPAgentPresence.PageGlow).
     /// Arc never had an agent, so it is off until the user turns it on.
     public var pageGlow = false
+    /// nil follows the default, including newly created profiles. An explicit list grants only its saved IDs.
+    public private(set) var allowedProfileKeys: Set<String>?
 
     public init(allowsScripts: Bool = false, allowsHistory: Bool = false, approvesAgents: Bool = false,
                 agents: [MCPAgent] = [], linger: MCPAgentPresence.Linger = .standard, pageGlow: Bool = false) {
@@ -187,7 +189,22 @@ public struct MCPSettings: Codable, Equatable, Sendable {
         self.pageGlow = pageGlow
     }
 
-    private enum CodingKeys: String, CodingKey { case allowsScripts, allowsHistory, approvesAgents, agents, lingerSeconds, pageGlow }
+    private enum CodingKeys: String, CodingKey {
+        case allowsScripts, allowsHistory, approvesAgents, agents, lingerSeconds, pageGlow, allowedProfileKeys
+    }
+
+    public func allowsProfile(_ id: UUID?) -> Bool {
+        allowedProfileKeys?.contains(CommandBarProfileScope.key(id)) ?? true
+    }
+
+    public mutating func setProfile(_ id: UUID?, allowed: Bool, profiles: [UUID]) {
+        let known = Set([CommandBarProfileScope.key(nil)] + profiles.map { CommandBarProfileScope.key($0) })
+        let key = CommandBarProfileScope.key(id)
+        guard known.contains(key) else { return }
+        var allowedKeys = (allowedProfileKeys ?? known).intersection(known)
+        if allowed { allowedKeys.insert(key) } else { allowedKeys.remove(key) }
+        allowedProfileKeys = allowedKeys == known ? nil : allowedKeys
+    }
 
     /// The tools the user's answers leave off.
     public var disabledTools: Set<String> {
@@ -199,14 +216,17 @@ public struct MCPSettings: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        allowsScripts = try c.decodeIfPresent(Bool.self, forKey: .allowsScripts) ?? false
-        allowsHistory = try c.decodeIfPresent(Bool.self, forKey: .allowsHistory) ?? false
-        approvesAgents = try c.decodeIfPresent(Bool.self, forKey: .approvesAgents) ?? false
-        agents = try c.decodeIfPresent([MCPAgent].self, forKey: .agents) ?? []
+        allowsScripts = (try? c.decodeIfPresent(Bool.self, forKey: .allowsScripts)) ?? false
+        allowsHistory = (try? c.decodeIfPresent(Bool.self, forKey: .allowsHistory)) ?? false
+        approvesAgents = (try? c.decodeIfPresent(Bool.self, forKey: .approvesAgents)) ?? false
+        agents = (try? c.decodeIfPresent([MCPAgent].self, forKey: .agents)) ?? []
         // A file from before the setting, or a number that isn't one of the choices: the standard.
         linger = MCPAgentPresence.Linger(saved: try? c.decodeIfPresent(Int.self, forKey: .lingerSeconds))
         // A file from before the switch, or a value that isn't true or false: off, as it was.
         pageGlow = (try? c.decodeIfPresent(Bool.self, forKey: .pageGlow)) ?? false
+        if c.contains(.allowedProfileKeys) {
+            allowedProfileKeys = (try? c.decode(Set<String>.self, forKey: .allowedProfileKeys)) ?? []
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -217,6 +237,7 @@ public struct MCPSettings: Codable, Equatable, Sendable {
         try c.encode(agents, forKey: .agents)
         try c.encode(linger.rawValue, forKey: .lingerSeconds)
         try c.encode(pageGlow, forKey: .pageGlow)
+        try c.encodeIfPresent(allowedProfileKeys?.sorted(), forKey: .allowedProfileKeys)
     }
 
     /// Missing or unreadable: nothing allowed, so every agent is asked again.

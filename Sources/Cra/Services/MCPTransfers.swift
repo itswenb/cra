@@ -21,11 +21,13 @@ final class MCPTransfers {
         uploads.removeAll(); uploadBytes = 0
     }
 
-    func stage(_ paths: [String]) async throws -> [String] {
+    func stage(_ paths: [String], protectedFolders: [URL]) async throws -> [String] {
         guard !closed, uploads.count < 16 else { throw failure("Upload staging limit reached or tab closed.") }
         let budget = 64 * 1024 * 1024 - uploadBytes
         // File reads/copies can block on storage. Keep them off the browser's main thread.
-        let staged = try await Task.detached(priority: .utility) { try Self.copyFiles(paths, budget: budget) }.value
+        let staged = try await Task.detached(priority: .utility) {
+            try Self.copyFiles(paths, budget: budget, protectedFolders: protectedFolders)
+        }.value
         guard !closed else {
             try? FileManager.default.removeItem(at: staged.directory)
             throw failure("Tab closed while staging upload files.")
@@ -44,7 +46,11 @@ final class MCPTransfers {
     }
 
     private struct Staged: Sendable { let directory: URL; let paths: [String]; let bytes: Int }
-    nonisolated private static func copyFiles(_ paths: [String], budget: Int) throws -> Staged {
+    nonisolated private static func copyFiles(_ paths: [String], budget: Int, protectedFolders: [URL]) throws -> Staged {
+        let protectedPaths = protectedFolders.map {
+            let path = DataFolderPath.resolved($0).path.lowercased()
+            return path.hasSuffix("/") ? path : path + "/"
+        }
         let directory = try Self.directory(kind: "upload")
         do {
             var staged: [String] = [], bytes = 0
@@ -57,6 +63,17 @@ final class MCPTransfers {
                 guard fstat(fd, &stat) == 0, stat.st_mode & S_IFMT == S_IFREG, stat.st_size >= 0,
                       stat.st_size <= 16 * 1024 * 1024, bytes + Int(stat.st_size) <= budget else {
                     throw failure("Uploads require regular files, at most 16 MiB each and 64 MiB staged per tab.")
+                }
+                if !protectedPaths.isEmpty {
+                    // Check the opened file, so symlinks in parent directories can't hide its location.
+                    var name = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+                    guard stat.st_nlink == 1, fcntl(fd, F_GETPATH, &name) == 0 else {
+                        throw failure("Cannot verify the upload file is outside Cra's data folders.")
+                    }
+                    let resolved = String(cString: name).lowercased()
+                    guard !protectedPaths.contains(where: resolved.hasPrefix) else {
+                        throw failure("Uploads from Cra's data folders are blocked while profile access is limited.")
+                    }
                 }
                 // Separate directories preserve duplicate filenames without overwriting.
                 let parent = directory.appendingPathComponent(String(index), isDirectory: true)

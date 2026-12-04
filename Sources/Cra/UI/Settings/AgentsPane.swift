@@ -8,6 +8,7 @@ import SwiftUI
 /// picked this design from four on 2 Dec 2026.
 struct AgentsPane: View {
     let actions: SettingsActions
+    @Environment(SidebarStore.self) private var store
     private var server: MCPServer { MCPServer.shared }
 
     var body: some View {
@@ -20,6 +21,8 @@ struct AgentsPane: View {
                     statusCard.padding(.top, 16)
                     SettingsHeader("Connect an agent").padding(.top, 20)
                     SettingsCard { MCPAgentTiles() }
+                    SettingsHeader("Profiles agents can access").padding(.top, 20)
+                    profileAccess
                     SettingsHeader("What agents may do").padding(.top, 20)
                     access
                     answered
@@ -29,6 +32,32 @@ struct AgentsPane: View {
                 .padding(.bottom, SettingsMetrics.paneBottom)
             }
         }
+    }
+
+    private var profileAccess: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsCard {
+                profileCheckbox(nil)
+                ForEach(store.profiles) { profile in
+                    SettingsCardDivider()
+                    profileCheckbox(profile.id)
+                }
+            }
+            SettingsFootnote("Uncheck a profile to hide its tabs and keep agents from using it.")
+            if server.limitsProfiles {
+                SettingsFootnote("Claude in Chrome is paused in Cra while profile access is limited. Claude can still connect to Cra through MCP.")
+            }
+        }
+    }
+
+    private func profileCheckbox(_ id: UUID?) -> some View {
+        Toggle(isOn: Binding(get: { server.allowsProfile(id) }, set: { server.setProfile(id, allowed: $0) })) {
+            Text(store.profileName(id)).font(.system(size: 13))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toggleStyle(.checkbox)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 36)
     }
 
     /// Allow local agents to control Cra, as a card that says whether agents can use Cra and which ones asked, with

@@ -2259,7 +2259,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             if let scripts = dict["mcpScripts"] { MCPServer.shared.allowsScripts = scripts == "on"; return }
             // mcpApprovesAgents=on|off: Settings ▸ Agents ▸ Approve local agents without asking.
             if let approve = dict["mcpApprovesAgents"] { MCPServer.shared.approvesAgents = approve == "on"; return }
-            // mcpHistory=on|off: Settings ▸ Agents ▸ Let agents read your history.
+            // mcpProfileAccess=on|off&profile=<UUID or default>: the profile checkbox in a test copy.
+            if let access = dict["mcpProfileAccess"], let key = dict["profile"],
+               ProcessInfo.processInfo.environment["CRA_COMMAND_FILE"] != nil,
+               UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["mcpEnabled"] != nil,
+               access == "on" || access == "off" {
+                let id = UUID(uuidString: key)
+                if key == "default" || id != nil { MCPServer.shared.setProfile(id, allowed: access == "on") }
+                return
+            }
             // historyHas=<text>: how many of Cra's history entries have that text in their address (an incognito Peek's
             // page must leave none, #907).
             if let text = dict["historyHas"] {
@@ -2283,6 +2291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 }
                 return
             }
+            // mcpHistory=on|off: Settings ▸ Agents ▸ Let agents read your history.
             if let history = dict["mcpHistory"] { MCPServer.shared.allowsHistory = history == "on"; return }
             // mcpPageGlow=on|off: Settings ▸ Agents ▸ Glow on the page an agent controls.
             if let glow = dict["mcpPageGlow"] { MCPServer.shared.pageGlow = glow == "on"; return }

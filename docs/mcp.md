@@ -35,8 +35,9 @@ For any other agent, **Copy MCP Configuration** and add the entry by hand. For C
 The same setting lets Claude Code reach Cra through the Claude in Chrome extension: only while it
 is on does Cra write that extension's native messaging host for Claude Code, or link the one
 Claude Code installed in a browser you imported from, and turning it off also ends the connection
-the extension already has. A host file you put in Cra's own NativeMessagingHosts folder yourself
-stays.
+the extension already has. While access is limited to selected profiles, Cra pauses the shared
+Claude in Chrome connector. Claude Code can still connect through MCP and use the selected
+profiles. Cra restores its native host manifest when you allow all profiles again.
 
 Keep Cra running. After moving the app or changing profiles, the tiles say **Update**.
 CraDev has its own profile and socket.
@@ -123,6 +124,17 @@ Private tabs and Little Windows are never listed or reachable, even with a known
 work only in web pages (http and https): Chrome's settings and password pages, extension pages,
 DevTools and local files are listed (`webPage: false`) but refused, and clicks or typing into an
 extension's frame inside a page (a password manager's menu) are refused too.
+
+In **Settings ▸ Agents ▸ Profiles agents can access**, all profiles are checked by default,
+including Default. Uncheck any profile to remove it from tab discovery and block calls targeting
+its tabs or spaces, even from a client that already knows their IDs. Its windowless pages close
+and their in-progress downloads are cancelled. With an explicit selection, a newly created
+profile needs to be checked before agents can use it.
+
+When no space is named, Cra uses the focused space if agents can use it, or another accessible
+space if one exists. An explicitly named space has to be accessible. Restricted history search
+reads the selected profiles' Chromium history, and file uploads from Cra's data folders are
+blocked while access is limited.
 
 ## Tools
 
@@ -262,8 +274,10 @@ lists its controls, and the site's notes when it's another site. `changes=false`
 - `page_network` starts capturing on its first call (Cra's own DevTools session; pages can't see
   it) and returns the last 100 of up to 1,000 requests: method, redacted URL, type, status or
   failure. Headers and bodies are never read. `writesOnly` and `clear` narrow and reset it.
-- `site_notes` keeps plain text per site (`host[:port]`) in `Notes/` in the data folder (0700
+- `site_notes` keeps plain text per profile and site (`host[:port]`) in the data folder (0700
   folder, 0600 files, 8 KB a site) for the agent's next visit. `page_snapshot` shows them first.
+  Passing a tab ID uses its profile. Without one, notes use the current accessible space's profile.
+  Older shared notes are available while all profiles are allowed.
   They count as page content: a page could have talked an agent into writing them. Cra never
   reads them itself.
 - `history_search` reads Cra's history (web pages only, newest first), only while **Let agents
@@ -271,9 +285,9 @@ lists its controls, and the site's notes when it's another site. `changes=false`
 
 ### Windowless pages
 
-`tab_open` with `windowless=true` makes a 1280×800 page outside the sidebar, in the space's
-profile (HttpOnly cookies included). It belongs to its connection, closes when that connection
-does (at most eight at once) and is needed only for `page_download`. It has no extensions, no
+`tab_open` with `windowless=true` makes a 1280×800 page outside the sidebar, in the chosen space's
+profile (HttpOnly cookies included). You can choose the space by name. The page belongs to its
+connection, closes when that connection does (at most eight at once) and is needed only for `page_download`. It has no extensions, no
 native browser UI and no permission prompts: new media and permission requests, external app
 links and popups are refused and file pickers cancelled (use `page_upload`). A JavaScript
 dialog waits for `page_dialog`, as in any tab (see **Dialogs** above). A refused permission request settles at once (the page reads `default`) and
